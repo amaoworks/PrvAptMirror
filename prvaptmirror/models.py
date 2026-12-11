@@ -14,6 +14,21 @@ class User:
     must_change_password: bool
     created_at: str
     last_login_at: str | None
+    auth_provider: str = "local"
+    oidc_issuer: str | None = None
+    oidc_sub: str | None = None
+    display_name: str | None = None
+    session_auth_method: str = "local"
+    session_oidc_username: str | None = None
+    oidc_groups: tuple[str, ...] = ()
+
+    @property
+    def is_oidc(self) -> bool:
+        return self.auth_provider == "oidc" or self.session_auth_method == "oidc"
+
+    @property
+    def label(self) -> str:
+        return self.display_name or self.username
 
 
 @dataclass

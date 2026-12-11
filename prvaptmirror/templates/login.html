@@ -4,16 +4,47 @@
 <section class="card auth-card" aria-labelledby="login-heading">
   <h1 id="login-heading">管理员登录</h1>
   <p class="auth-subtitle muted">个人apt仓库后台</p>
+  {% if notice %}<p class="ok flash auth-flash" role="status">{{ notice }}</p>{% endif %}
   {% if error %}<p class="err flash auth-flash" role="alert">{{ error }}</p>{% endif %}
-  <form class="login-form" method="post" action="/admin/login">
-    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <label for="username">用户名</label>
-    <input id="username" name="username" type="text" autocomplete="username" placeholder="输入管理员用户名" required>
-    <label for="password">密码</label>
-    <input id="password" name="password" type="password" autocomplete="current-password" placeholder="输入密码" required>
-    <div class="auth-submit">
-      <button type="submit">登录系统</button>
+
+  {% if oidc_enabled %}
+    <div class="auth-oidc-actions">
+      <a class="btn auth-primary-btn" href="{{ oidc_login_url }}">使用 YPASS 单点登录</a>
+      {% if oidc_logout_url %}
+        <a class="btn btn-secondary auth-primary-btn" href="{{ oidc_logout_url }}">同时退出 YPASS 全局会话</a>
+      {% endif %}
     </div>
-  </form>
+  {% endif %}
+
+  {% if auth_mode == "hybrid" %}
+    <details class="auth-fallback" {% if expand_local %}open{% endif %}>
+      <summary>使用本地管理员密码登录</summary>
+      <form class="login-form" method="post" action="/admin/login">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="next_path" value="{{ next_path or '/admin/' }}">
+        <label for="username">用户名</label>
+        <input id="username" name="username" type="text" autocomplete="username" placeholder="输入管理员用户名" required>
+        <label for="password">密码</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" placeholder="输入密码" required>
+        <div class="auth-submit">
+          <button type="submit" class="btn-secondary">本地密码登录</button>
+        </div>
+      </form>
+    </details>
+  {% elif local_auth_enabled is not defined or local_auth_enabled %}
+    <form class="login-form" method="post" action="/admin/login">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      {% if next_path is defined %}<input type="hidden" name="next_path" value="{{ next_path }}">{% endif %}
+      <label for="username">用户名</label>
+      <input id="username" name="username" type="text" autocomplete="username" placeholder="输入管理员用户名" required>
+      <label for="password">密码</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" placeholder="输入密码" required>
+      <div class="auth-submit">
+        <button type="submit">登录系统</button>
+      </div>
+    </form>
+  {% else %}
+    <p class="form-hint auth-hint muted">当前仅开启 YPASS 单点登录，需命中管理员白名单方可访问后台。</p>
+  {% endif %}
 </section>
 {% endblock %}

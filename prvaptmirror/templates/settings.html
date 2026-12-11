@@ -8,7 +8,7 @@
 {% if saved %}<p class="ok flash page-notice" role="status">设置已保存。</p>{% endif %}
 {% if error %}<p class="err flash page-notice" role="alert">{{ error }}</p>{% endif %}
 
-<form class="settings-form" method="post" action="/admin/settings">
+<form class="settings-form" method="post" action="/admin/settings" data-settings-form>
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
 
   <section class="card" aria-labelledby="settings-url-heading">
@@ -16,7 +16,100 @@
     <label for="public_url">公开 URL</label>
     <input id="public_url" name="public_url" type="text" required
            value="{{ values.public_url }}" placeholder="https://apt.example.com">
-    <p class="form-hint muted">用于生成客户端接入命令。</p>
+    <p class="form-hint muted">用于生成客户端接入命令。同时作为 YPASS 单点登录回调地址前缀。</p>
+  </section>
+
+  <section class="card" aria-labelledby="settings-auth-heading" data-oidc-settings>
+    <h2 id="settings-auth-heading">身份认证与 YPASS 权限</h2>
+    <label for="auth_mode">后台登录方式</label>
+    <select id="auth_mode" name="auth_mode">
+      <option value="local" {% if values.auth_mode == "local" %}selected{% endif %}>仅本地管理员密码（默认）</option>
+      <option value="hybrid" {% if values.auth_mode == "hybrid" %}selected{% endif %}>混合模式：YPASS 单点登录 + 本地应急密码（推荐）</option>
+      <option value="ypass_only" {% if values.auth_mode == "ypass_only" %}selected{% endif %}>仅 YPASS 单点登录（关闭网页本地密码，支持 YPAGE 免密直达）</option>
+    </select>
+    <p class="form-hint muted">APT 客户端访问 <code>/apt/</code> 不受后台登录方式影响。</p>
+
+    <div class="oidc-fields-wrap" data-oidc-fields {% if values.auth_mode == "local" %}hidden{% endif %}>
+      <div class="oidc-callback-block">
+        <p class="form-hint">在 YPAGE 的 <code>/oidc</code> 注册客户端时，将以下回调地址填入「回调地址」：</p>
+        <div class="code-box oidc-code-box">
+          <div class="code-box-header">
+            <span>OIDC 回调地址（Redirect URI）</span>
+            <button type="button" class="btn-copy" data-copy-command>复制地址</button>
+          </div>
+          <pre data-oidc-callback-preview>{{ oidc_callback_url }}</pre>
+        </div>
+        <p class="copy-feedback muted" role="status"></p>
+      </div>
+
+      <label for="oidc_issuer">YPASS Issuer（签发地址）</label>
+      <input id="oidc_issuer" name="oidc_issuer" type="text" maxlength="2048"
+             value="{{ values.oidc_issuer }}" placeholder="https://pass.example.com">
+      <p class="form-hint muted">填写 YPAGE / YPASS 的认证服务根地址（系统自动请求 <code>/.well-known/openid-configuration</code>）。</p>
+
+      <div class="form-grid-2">
+        <div>
+          <label for="oidc_client_id">Client ID</label>
+          <input id="oidc_client_id" name="oidc_client_id" type="text" maxlength="256"
+                 value="{{ values.oidc_client_id }}" placeholder="app_...">
+        </div>
+        <div>
+          <label for="oidc_client_secret">Client Secret</label>
+          <input id="oidc_client_secret" name="oidc_client_secret" type="password" autocomplete="new-password"
+                 value="" placeholder="{{ '已配置；留空则保持不变' if oidc_secret_configured else '粘贴 YPAGE 生成的密钥' }}">
+          <p class="form-hint muted">使用应用密钥加密存储，保存后不会在页面回显。</p>
+        </div>
+      </div>
+
+      {% if oidc_secret_configured %}
+        <label class="checkbox-label">
+          <input name="clear_oidc_secret" type="checkbox" value="yes">
+          <span>清除已保存的 Client Secret</span>
+        </label>
+      {% endif %}
+
+      <div class="section-actions" data-oidc-test>
+        <div class="toolbar">
+          <button class="btn-secondary" type="button"
+                  hx-post="/admin/settings/oidc/test"
+                  hx-include="closest form"
+                  hx-target="#oidc-test-result"
+                  hx-swap="innerHTML"
+                  hx-disabled-elt="this"
+                  hx-indicator="#oidc-test-loading">测试 YPASS 连接</button>
+          <span id="oidc-test-loading" class="htmx-indicator muted" role="status">正在验证 Discovery 与签名公钥…</span>
+        </div>
+        <div id="oidc-test-result" aria-live="polite"></div>
+      </div>
+
+      <fieldset class="field-group">
+        <legend>管理员权限白名单（默认拒绝未授权账号）</legend>
+        <p class="form-hint">YPASS 中的所有成员均可完成身份认证，但<strong>仅命中以下任一条件</strong>的账号允许访问此后台；其余账号将收到 403 无权限提示（两项至少填写一项）。</p>
+        <div class="form-grid-2">
+          <div>
+            <label for="oidc_admin_groups">允许的管理员用户组（groups）</label>
+            <input id="oidc_admin_groups" name="oidc_admin_groups" type="text"
+                   value="{{ values.oidc_admin_groups }}" placeholder="apt-admin">
+            <p class="form-hint muted">对应 YPAGE「用户管理」中的用户组名称，多个用英文逗号分隔。</p>
+          </div>
+          <div>
+            <label for="oidc_admin_users">允许的管理员账号（用户名或 Sub）</label>
+            <input id="oidc_admin_users" name="oidc_admin_users" type="text"
+                   value="{{ values.oidc_admin_users }}" placeholder="admin">
+            <p class="form-hint muted">填写 YPASS 登录用户名或用户 UUID，多个用英文逗号分隔。</p>
+          </div>
+        </div>
+      </fieldset>
+
+      {% if not user.is_oidc %}
+        <div class="panel oidc-lockout-panel" data-ypass-only-confirm {% if values.auth_mode != "ypass_only" %}hidden{% endif %}>
+          <label class="checkbox-label">
+            <input name="confirm_ypass_only" type="checkbox" value="yes">
+            <span>确认关闭网页本地密码登录（建议先用「混合模式」完成一次 YPASS 登录验证；应急恢复可在容器执行 <code>prvaptmirror-admin auth-mode --mode hybrid</code>）。</span>
+          </label>
+        </div>
+      {% endif %}
+    </div>
   </section>
 
   <section class="card" aria-labelledby="settings-repo-heading">

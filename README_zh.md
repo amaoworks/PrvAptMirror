@@ -55,9 +55,21 @@ Compose 使用 `restart: unless-stopped`，进程退出或 Docker 重启后会�
 
 ## 网站设置
 
-登录后可在 **设置** 页面管理公开 URL、Suite、Codename、Component、架构、Origin、Label、上传限制和新会话期限。首次启动时环境变量中的业务参数只用于初始化数据库，此后以网站保存的设置为准。修改仓库元数据会自动重建并重新签名索引；失败时设置会回滚，中途崩溃则在下次启动时恢复一致状态。
+登录后可在 **设置** 页面管理公开 URL、身份认证与 YPASS 权限、Suite、Codename、Component、架构、Origin、Label、上传限制和新会话期限。首次启动时环境变量中的业务参数只用于初始化数据库，此后以网站保存的设置为准。修改仓库元数据会自动重建并重新签名索引；失败时设置会回滚，中途崩溃则在下次启动时恢复一致状态。
 
 镜像版本、宿主机数据目录、绑定地址、端口、可信代理和密钥仍由部署环境管理。`.env.example` 因此只保留四个部署参数。
+
+### YPASS 单点登录与权限控制
+
+后台原生支持接入 [YPAGE](https://github.com/amaoworks/YPAGE) 内置的 **YPASS**（标准 OIDC Authorization Code + PKCE `S256`），不影响 APT 客户端访问 `/apt/`，也不影响 `/healthz`、`/readyz` 与 YPAGE 在线状态探测：
+
+1. 在 YPAGE 的 `/oidc` 注册客户端，回调地址填写设置页展示的 `<公开 URL>/admin/oidc/callback`（如启用「跳过授权确认」，从 YPAGE 点击卡片可免密直达）。
+2. 在后台 **设置 → 身份认证与 YPASS 权限** 中选择登录方式：
+   - **仅本地管理员密码**（默认）；
+   - **混合模式**（推荐）：提供 YPASS 单点登录，同时折叠保留本地管理员应急密码；
+   - **仅 YPASS 单点登录**：关闭网页本地密码入口，未登录访问后台时自动拉起 YPASS 登录。
+3. 填入 Issuer、Client ID 与 Client Secret（由 `data/secret-key` 派生密钥加密保存，页面不回显），可点击「测试 YPASS 连接」校验 Discovery 与签名公钥。
+4. **管理员白名单（默认拒绝）**：由于 YPASS 中任意有效成员均可完成认证，启用 YPASS 时必须至少填写一个允许的**管理员用户组**（匹配 `groups` 声明）或**管理员账号**（匹配 `preferred_username` 或 `sub`）。未命中白名单的账号会收到 403 无访问权限提示；OIDC 登录会话不允许修改或设置本地密码，并会周期性向 YPASS 复核账号状态与用户组变更。
 
 ## 自动软件来源
 
@@ -84,10 +96,11 @@ GitHub Token 为可选项，可用于私有仓库或提高 API 限额。Token �
 
 项目不会额外构建 Worker 镜像或启动 Worker 服务：网站、定时调度、下载、软件包导入和 APT 发布都在唯一的 `app` 容器中运行。
 
-如果忘记管理员密码，可在交互式终端中重置：
+如果忘记管理员密码，或在「仅 YPASS 单点登录」模式下遇到认证中心故障，可在交互式终端中重置密码或切回混合/本地登录模式：
 
 ```bash
 docker compose exec app prvaptmirror-admin reset-password --username admin
+docker compose exec app prvaptmirror-admin auth-mode --mode hybrid
 ```
 
 ## 容器版本发布

@@ -168,6 +168,47 @@ if (uploadForm) {
   });
 }
 
+const settingsForm = document.querySelector("[data-settings-form]");
+if (settingsForm) {
+  const authMode = document.getElementById("auth_mode");
+  const oidcFields = settingsForm.querySelector("[data-oidc-fields]");
+  const ypassOnlyConfirm = settingsForm.querySelector("[data-ypass-only-confirm]");
+  const publicUrlInput = document.getElementById("public_url");
+  const callbackPreview = settingsForm.querySelector("[data-oidc-callback-preview]");
+  const oidcResult = document.getElementById("oidc-test-result");
+
+  const syncAuthSettings = () => {
+    if (!authMode || !oidcFields) return;
+    const mode = authMode.value;
+    oidcFields.hidden = mode === "local";
+    if (ypassOnlyConfirm) {
+      ypassOnlyConfirm.hidden = mode !== "ypass_only";
+    }
+  };
+  const syncCallbackPreview = () => {
+    if (!publicUrlInput || !callbackPreview) return;
+    const base = publicUrlInput.value.trim().replace(/\/+$/, "");
+    if (base) callbackPreview.textContent = `${base}/admin/oidc/callback`;
+  };
+  authMode?.addEventListener("change", syncAuthSettings);
+  publicUrlInput?.addEventListener("input", syncCallbackPreview);
+  syncAuthSettings();
+  syncCallbackPreview();
+
+  if (oidcResult) {
+    ["htmx:responseError", "htmx:sendError", "htmx:timeout"].forEach((name) => {
+      document.body.addEventListener(name, (event) => {
+        if (event.detail?.target !== oidcResult) return;
+        const notice = document.createElement("p");
+        notice.className = "err flash";
+        notice.setAttribute("role", "alert");
+        notice.textContent = "连接测试请求失败，请稍后重试。";
+        oidcResult.replaceChildren(notice);
+      });
+    });
+  }
+}
+
 document.querySelectorAll("[data-copy-command]").forEach((button) => {
   button.addEventListener("click", async () => {
     const box = button.closest(".code-box");

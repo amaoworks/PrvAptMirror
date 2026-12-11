@@ -1,0 +1,29 @@
+{% if error %}
+  <p class="err flash" role="alert">{{ error }}</p>
+{% elif probe %}
+  <div class="panel oidc-probe-panel" role="status">
+    <p class="oidc-probe-title">
+      <span class="badge badge-ok">连接正常</span>
+      <span>已识别 OIDC 服务，检测到 {{ probe.signing_key_count }} 个可用签名公钥（{{ probe.signing_algorithms | join(", ") }}）。</span>
+    </p>
+    {% if not probe.groups_scope_supported %}
+      <p class="warn flash">远端 Discovery 未声明 <code>groups</code> Scope，基于用户组的权限匹配可能不可用，请改用管理员账号白名单。</p>
+    {% endif %}
+    <div class="kv">
+      <span class="k">Issuer</span>
+      <span class="v"><code>{{ probe.issuer }}</code></span>
+    </div>
+    <div class="kv">
+      <span class="k">授权端点</span>
+      <span class="v"><code>{{ probe.authorization_endpoint }}</code></span>
+    </div>
+    <div class="kv">
+      <span class="k">令牌端点</span>
+      <span class="v"><code>{{ probe.token_endpoint }}</code></span>
+    </div>
+    <div class="kv">
+      <span class="k">建议回调地址</span>
+      <span class="v"><code>{{ probe.callback_url }}</code></span>
+    </div>
+  </div>
+{% endif %}

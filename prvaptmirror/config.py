@@ -29,6 +29,9 @@ def public_url_is_loopback(url: str) -> bool:
     return is_loopback_host(urlparse(url).hostname)
 
 
+AUTH_MODES = ("local", "hybrid", "ypass_only")
+
+
 @dataclass(frozen=True)
 class Config:
     data_dir: Path
@@ -54,6 +57,12 @@ class Config:
     gpg_passphrase_file: Path | None
     session_days: int
     package_keep_versions: int = 3
+    auth_mode: str = "local"
+    oidc_issuer: str = ""
+    oidc_client_id: str = ""
+    oidc_client_secret_encrypted: str = ""
+    oidc_admin_groups: tuple[str, ...] = ()
+    oidc_admin_users: tuple[str, ...] = ()
 
     @property
     def repo_dir(self) -> Path:
@@ -106,6 +115,17 @@ class Config:
     def apt_base(self) -> str:
         return self.public_url.rstrip("/") + "/apt"
 
+    @property
+    def oidc_enabled(self) -> bool:
+        return self.auth_mode in {"hybrid", "ypass_only"}
+
+    @property
+    def local_auth_enabled(self) -> bool:
+        return self.auth_mode in {"local", "hybrid"}
+
+    def oidc_callback_url(self) -> str:
+        return self.public_url.rstrip("/") + "/admin/oidc/callback"
+
 
 def _ensure_secret(data_dir: Path) -> str:
     env = os.environ.get("PRVAPT_SECRET_KEY", "").strip()
@@ -147,9 +167,21 @@ def load_config(environ: dict[str, str] | None = None) -> Config:
     archs = tuple(_csv(env.get("PRVAPT_ARCHS", "amd64,arm64,all")))
     if not archs:
         archs = ("amd64", "arm64", "all")
+    secret_key = _ensure_secret(data_dir)
+    auth_mode = env.get("PRVAPT_AUTH_MODE", "local").strip().lower() or "local"
+    oidc_issuer = env.get("PRVAPT_OIDC_ISSUER", "").strip().rstrip("/")
+    oidc_client_id = env.get("PRVAPT_OIDC_CLIENT_ID", "").strip()
+    raw_oidc_secret = env.get("PRVAPT_OIDC_CLIENT_SECRET", "").strip()
+    oidc_secret_enc = ""
+    if raw_oidc_secret:
+        from prvaptmirror.oidc import encrypt_oidc_secret
+
+        oidc_secret_enc = encrypt_oidc_secret(secret_key, raw_oidc_secret)
+    oidc_admin_groups = tuple(_csv(env.get("PRVAPT_OIDC_ADMIN_GROUPS", "")))
+    oidc_admin_users = tuple(item.lower() for item in _csv(env.get("PRVAPT_OIDC_ADMIN_USERS", "")))
     return Config(
         data_dir=data_dir,
-        secret_key=_ensure_secret(data_dir),
+        secret_key=secret_key,
         admin_user=env.get("PRVAPT_ADMIN_USER", "admin").strip() or "admin",
         admin_password=pw,
         public_url=public_url,
@@ -170,6 +202,12 @@ def load_config(environ: dict[str, str] | None = None) -> Config:
         gpg_fingerprint=fpr,
         gpg_passphrase_file=Path(pass_file) if pass_file else None,
         session_days=int(env.get("PRVAPT_SESSION_DAYS", "7")),
+        auth_mode=auth_mode,
+        oidc_issuer=oidc_issuer,
+        oidc_client_id=oidc_client_id,
+        oidc_client_secret_encrypted=oidc_secret_enc,
+        oidc_admin_groups=oidc_admin_groups,
+        oidc_admin_users=oidc_admin_users,
     )
 
 
@@ -181,6 +219,17 @@ def validate_startup(cfg: Config) -> None:
         )
     if cfg.cookie_secure not in {"auto", "true", "false"}:
         raise RuntimeError("PRVAPT_COOKIE_SECURE must be auto, true, or false")
+    if cfg.auth_mode not in AUTH_MODES:
+        raise RuntimeError("认证模式必须是 local、hybrid 或 ypass_only")
+    if cfg.oidc_enabled:
+        if not cfg.oidc_issuer:
+            raise RuntimeError("启用 YPASS 登录时必须填写 Issuer 地址")
+        if not cfg.oidc_client_id:
+            raise RuntimeError("启用 YPASS 登录时必须填写 Client ID")
+        if not cfg.oidc_client_secret_encrypted:
+            raise RuntimeError("启用 YPASS 登录时必须配置 Client Secret")
+        if not cfg.oidc_admin_groups and not cfg.oidc_admin_users:
+            raise RuntimeError("启用 YPASS 登录时必须至少配置一个允许的管理员用户组或管理员账号")
 
 
 def ensure_data_dirs(cfg: Config) -> None:

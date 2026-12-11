@@ -10,7 +10,7 @@ from pathlib import Path
 from prvaptmirror.config import Config
 from prvaptmirror.models import PackageRow, User
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 MIGRATIONS: dict[int, str] = {
     1: """
@@ -141,6 +141,23 @@ CREATE TABLE source_artifacts (
 CREATE INDEX idx_source_artifacts_source
   ON source_artifacts(source_id, id DESC);
 """,
+    3: """
+ALTER TABLE users ADD COLUMN auth_provider TEXT NOT NULL DEFAULT 'local';
+ALTER TABLE users ADD COLUMN oidc_issuer TEXT;
+ALTER TABLE users ADD COLUMN oidc_sub TEXT;
+ALTER TABLE users ADD COLUMN display_name TEXT;
+
+CREATE UNIQUE INDEX idx_users_oidc_identity
+  ON users(oidc_issuer, oidc_sub)
+  WHERE oidc_issuer IS NOT NULL AND oidc_sub IS NOT NULL;
+
+ALTER TABLE sessions ADD COLUMN auth_method TEXT NOT NULL DEFAULT 'local';
+ALTER TABLE sessions ADD COLUMN oidc_username TEXT;
+ALTER TABLE sessions ADD COLUMN oidc_groups_json TEXT;
+ALTER TABLE sessions ADD COLUMN oidc_access_token_encrypted TEXT;
+ALTER TABLE sessions ADD COLUMN oidc_token_expires_at TEXT;
+ALTER TABLE sessions ADD COLUMN oidc_verified_at TEXT;
+""",
 }
 
 
@@ -197,6 +214,7 @@ def set_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
 
 
 def user_from_row(row: sqlite3.Row) -> User:
+    keys = row.keys()
     return User(
         id=row["id"],
         username=row["username"],
@@ -204,11 +222,26 @@ def user_from_row(row: sqlite3.Row) -> User:
         must_change_password=bool(row["must_change_password"]),
         created_at=row["created_at"],
         last_login_at=row["last_login_at"],
+        auth_provider=str(row["auth_provider"]) if "auth_provider" in keys and row["auth_provider"] else "local",
+        oidc_issuer=row["oidc_issuer"] if "oidc_issuer" in keys else None,
+        oidc_sub=row["oidc_sub"] if "oidc_sub" in keys else None,
+        display_name=row["display_name"] if "display_name" in keys else None,
     )
 
 
 def get_user_by_username(conn: sqlite3.Connection, username: str) -> User | None:
-    row = conn.execute("SELECT * FROM users WHERE username = ? COLLATE NOCASE", (username,)).fetchone()
+    row = conn.execute(
+        "SELECT * FROM users WHERE username = ? COLLATE NOCASE AND auth_provider = 'local'",
+        (username,),
+    ).fetchone()
+    return user_from_row(row) if row else None
+
+
+def get_user_by_oidc(conn: sqlite3.Connection, issuer: str, sub: str) -> User | None:
+    row = conn.execute(
+        "SELECT * FROM users WHERE auth_provider = 'oidc' AND oidc_issuer = ? AND oidc_sub = ?",
+        (issuer, sub),
+    ).fetchone()
     return user_from_row(row) if row else None
 
 

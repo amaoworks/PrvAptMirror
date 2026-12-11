@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
 import os
 from functools import lru_cache
@@ -23,11 +24,31 @@ from prvaptmirror.auth import (
     SESSION_COOKIE,
     authenticate,
     change_password,
+    create_oidc_session,
     create_session,
     delete_session,
+    delete_sessions_by_method,
     load_session_user,
+    upsert_oidc_user,
 )
 from prvaptmirror.config import Config
+from prvaptmirror.oidc import (
+    FLOW_COOKIE,
+    FLOW_TTL_SECONDS,
+    OidcConfigError,
+    OidcError,
+    build_authorization_request,
+    build_end_session_url,
+    decode_flow_cookie,
+    discover_provider,
+    encode_flow_cookie,
+    encrypt_oidc_secret,
+    exchange_code_for_identity,
+    is_oidc_admin,
+    normalize_oidc_issuer,
+    probe_oidc_provider,
+    safe_admin_next,
+)
 from prvaptmirror.csrf import (
     COOKIE as CSRF_COOKIE,
     FORM_FIELD,
@@ -86,6 +107,7 @@ from prvaptmirror.settings import (
     load_app_config,
     repository_settings_changed,
     save_app_config,
+    ui_setting_values,
 )
 from prvaptmirror.source_sync import preview_github_source, preview_http_directory, preview_package_patterns
 
@@ -206,17 +228,38 @@ def _set_session_cookie(request: Request, response: Response, token: str) -> Non
     )
 
 
+def _set_flow_cookie(request: Request, response: Response, value: str) -> None:
+    cfg = _cfg(request)
+    response.set_cookie(
+        FLOW_COOKIE,
+        value,
+        max_age=FLOW_TTL_SECONDS,
+        httponly=True,
+        samesite="lax",
+        path="/admin",
+        secure=cookie_secure_flag(request, cfg),
+    )
+
+
+def _clear_flow_cookie(response: Response) -> None:
+    response.delete_cookie(FLOW_COOKIE, path="/admin")
+
+
 def current_user(request: Request) -> User | None:
     cfg = _cfg(request)
     conn = connect(cfg)
     try:
         if cfg.insecure_no_auth:
-            row = conn.execute("SELECT * FROM users ORDER BY id LIMIT 1").fetchone()
+            row = conn.execute(
+                "SELECT * FROM users WHERE auth_provider = 'local' ORDER BY id LIMIT 1"
+            ).fetchone()
+            if row is None:
+                row = conn.execute("SELECT * FROM users ORDER BY id LIMIT 1").fetchone()
             if row:
                 from prvaptmirror.db import user_from_row
 
                 return user_from_row(row)
-        return load_session_user(conn, request.cookies.get(SESSION_COOKIE))
+        return load_session_user(conn, request.cookies.get(SESSION_COOKIE), cfg=cfg)
     finally:
         conn.close()
 
@@ -249,22 +292,78 @@ def _flash_ctx(
     return ctx
 
 
-@router.get("/login", response_class=HTMLResponse)
-def login_get(request: Request):
-    if current_user(request):
-        return RedirectResponse("/admin/", status_code=303)
-    token = request.cookies.get(CSRF_COOKIE) or issue_anon_token()
+def _login_page_response(
+    request: Request,
+    *,
+    csrf_token_value: str | None = None,
+    error: str | None = None,
+    notice: str | None = None,
+    status_code: int = 200,
+    expand_local: bool = False,
+) -> Response:
+    cfg = _cfg(request)
+    next_path = safe_admin_next(request.query_params.get("next"))
+    oidc_login_url = "/admin/oidc/login"
+    if next_path != "/admin/":
+        oidc_login_url += "?" + urlencode({"next": next_path})
+    token = csrf_token_value or request.cookies.get(CSRF_COOKIE) or issue_anon_token()
     response = templates.TemplateResponse(
-        request, "login.html", _flash_ctx(request, None, token)
+        request,
+        "login.html",
+        _flash_ctx(
+            request,
+            None,
+            token,
+            {
+                "auth_mode": cfg.auth_mode,
+                "oidc_enabled": cfg.oidc_enabled,
+                "local_auth_enabled": cfg.local_auth_enabled,
+                "oidc_login_url": oidc_login_url,
+                "oidc_logout_url": build_end_session_url(cfg) if notice else None,
+                "next_path": next_path,
+                "error": error,
+                "notice": notice,
+                "expand_local": expand_local,
+            },
+        ),
+        status_code=status_code,
     )
     _attach_csrf(request, response, None)
     set_csrf_cookie(
         response,
         token,
-        secure=cookie_secure_flag(request, _cfg(request)),
+        secure=cookie_secure_flag(request, cfg),
         max_age=86400,
     )
     return response
+
+
+@router.api_route("/login", methods=["GET", "HEAD"], response_class=HTMLResponse)
+def login_get(request: Request):
+    if current_user(request):
+        return RedirectResponse("/admin/", status_code=303)
+    cfg = _cfg(request)
+    logged_out = request.query_params.get("logged_out") == "1"
+    manual = request.query_params.get("manual") == "1"
+    err_param = request.query_params.get("err", "").strip()
+    user_agent = (request.headers.get("user-agent") or "").strip()
+    is_ypage_probe = user_agent.startswith("YPAGE/")
+    if (
+        cfg.auth_mode == "ypass_only"
+        and request.method == "GET"
+        and not logged_out
+        and not manual
+        and not err_param
+        and not is_ypage_probe
+    ):
+        next_path = safe_admin_next(request.query_params.get("next"))
+        dest = "/admin/oidc/login"
+        if next_path != "/admin/":
+            dest += "?" + urlencode({"next": next_path})
+        return RedirectResponse(dest, status_code=303)
+    error = "当前账号没有后台访问权限或已被撤销。" if err_param == "forbidden" else None
+    notice = "已退出当前后台会话。" if logged_out else None
+    return _login_page_response(request, error=error, notice=notice)
 
 
 @router.post("/login")
@@ -273,43 +372,49 @@ async def login_post(
     username: Annotated[str, Form()] = "",
     password: Annotated[str, Form()] = "",
     csrf_token: Annotated[str, Form()] = "",
+    next_path: Annotated[str, Form()] = "",
 ):
     cfg = _cfg(request)
     expected = request.cookies.get(CSRF_COOKIE, "")
     if not verify_csrf(request, cfg, csrf_token, expected):
-        response = templates.TemplateResponse(
+        return _login_page_response(
             request,
-            "login.html",
-            _flash_ctx(request, None, expected, {"error": "CSRF 校验失败，请刷新后重试"}),
+            csrf_token_value=expected,
+            error="CSRF 校验失败，请刷新后重试",
             status_code=400,
+            expand_local=True,
         )
-        _attach_csrf(request, response, None)
-        return response
+    if not cfg.local_auth_enabled:
+        emit("login_fail", reason="local_auth_disabled", ip=client_ip(request, cfg))
+        return _login_page_response(
+            request,
+            csrf_token_value=expected,
+            error="当前已启用仅 YPASS 登录，网页本地密码登录已关闭",
+            status_code=403,
+        )
     conn = connect(cfg)
     try:
         ip = client_ip(request, cfg)
         if is_locked(conn, ip):
             emit("login_fail", reason="rate_limit", ip=ip)
-            response = templates.TemplateResponse(
+            return _login_page_response(
                 request,
-                "login.html",
-                _flash_ctx(request, None, expected, {"error": "登录失败次数过多，请 15 分钟后再试"}),
+                csrf_token_value=expected,
+                error="登录失败次数过多，请 15 分钟后再试",
                 status_code=429,
+                expand_local=True,
             )
-            _attach_csrf(request, response, None)
-            return response
         user = authenticate(conn, username.strip(), password)
         if user is None:
             record_attempt(conn, ip, username.strip(), False)
             emit("login_fail", reason="bad_credentials", ip=ip)
-            response = templates.TemplateResponse(
+            return _login_page_response(
                 request,
-                "login.html",
-                _flash_ctx(request, None, expected, {"error": "用户名或密码错误"}),
+                csrf_token_value=expected,
+                error="用户名或密码错误",
                 status_code=401,
+                expand_local=True,
             )
-            _attach_csrf(request, response, None)
-            return response
         record_attempt(conn, ip, username.strip(), True)
         token = create_session(
             conn,
@@ -319,7 +424,7 @@ async def login_post(
             user_agent=request.headers.get("user-agent"),
         )
         emit("login_ok", user=user.username, ip=ip)
-        dest = "/admin/password" if user.must_change_password else "/admin/"
+        dest = "/admin/password" if user.must_change_password else safe_admin_next(next_path)
         response = RedirectResponse(dest, status_code=303)
         _set_session_cookie(request, response, token)
         _attach_csrf(request, response, user)
@@ -338,6 +443,165 @@ async def login_post(
         conn.close()
 
 
+@router.get("/oidc/login")
+async def oidc_login(request: Request):
+    cfg = _cfg(request)
+    if not cfg.oidc_enabled:
+        return RedirectResponse("/admin/login", status_code=303)
+    next_path = safe_admin_next(request.query_params.get("next"))
+    prompt = "login" if request.query_params.get("prompt") == "login" else None
+    if prompt is None and current_user(request) is not None:
+        return RedirectResponse(next_path, status_code=303)
+    try:
+        metadata = await asyncio.to_thread(discover_provider, cfg.oidc_issuer)
+        auth_url, flow = build_authorization_request(
+            cfg,
+            metadata,
+            next_path=next_path,
+            prompt=prompt,
+        )
+    except (OidcError, OidcConfigError) as exc:
+        emit("oidc_login_fail", reason="discovery_error", error=str(exc), ip=client_ip(request, cfg))
+        return _login_page_response(
+            request,
+            error=f"无法发起 YPASS 单点登录：{exc}",
+            status_code=502,
+        )
+    response = RedirectResponse(auth_url, status_code=303)
+    _set_flow_cookie(request, response, encode_flow_cookie(cfg.secret_key, flow))
+    return response
+
+
+@router.get("/oidc/callback", response_class=HTMLResponse)
+async def oidc_callback(request: Request):
+    cfg = _cfg(request)
+    if not cfg.oidc_enabled:
+        response = RedirectResponse("/admin/login", status_code=303)
+        _clear_flow_cookie(response)
+        return response
+
+    ip = client_ip(request, cfg)
+    idp_error = (request.query_params.get("error") or "").strip()
+    if idp_error:
+        emit("oidc_login_fail", reason=f"idp_{idp_error[:64]}", ip=ip)
+        message = "YPASS 授权已被取消或拒绝" if idp_error == "access_denied" else f"YPASS 登录未完成（{idp_error[:64]}）"
+        response = _login_page_response(request, error=message, status_code=400)
+        _clear_flow_cookie(response)
+        return response
+
+    flow = decode_flow_cookie(cfg.secret_key, request.cookies.get(FLOW_COOKIE))
+    code = (request.query_params.get("code") or "").strip()
+    state = (request.query_params.get("state") or "").strip()
+    if (
+        flow is None
+        or not code
+        or not state
+        or flow.issuer.rstrip("/") != cfg.oidc_issuer.rstrip("/")
+        or flow.client_id != cfg.oidc_client_id
+        or not hmac.compare_digest(flow.state, state)
+    ):
+        emit("oidc_login_fail", reason="invalid_flow_state", ip=ip)
+        response = _login_page_response(
+            request,
+            error="单点登录状态已过期或校验失败，请重新发起登录",
+            status_code=400,
+        )
+        _clear_flow_cookie(response)
+        return response
+
+    try:
+        identity = await asyncio.to_thread(
+            exchange_code_for_identity,
+            cfg,
+            code=code,
+            flow=flow,
+        )
+    except (OidcError, OidcConfigError) as exc:
+        emit("oidc_login_fail", reason="exchange_failed", error=str(exc), ip=ip)
+        response = _login_page_response(request, error=str(exc), status_code=401)
+        _clear_flow_cookie(response)
+        return response
+
+    if not is_oidc_admin(
+        cfg,
+        sub=identity.sub,
+        preferred_username=identity.preferred_username,
+        groups=identity.groups,
+    ):
+        emit(
+            "oidc_access_denied",
+            sub=identity.sub,
+            username=identity.preferred_username or "",
+            groups=list(identity.groups),
+            ip=ip,
+        )
+        anon_csrf = request.cookies.get(CSRF_COOKIE) or issue_anon_token()
+        response = templates.TemplateResponse(
+            request,
+            "forbidden.html",
+            _flash_ctx(
+                request,
+                None,
+                anon_csrf,
+                {
+                    "identity_name": identity.display_name,
+                    "identity_username": identity.preferred_username,
+                    "identity_sub": identity.sub,
+                    "identity_groups": identity.groups,
+                    "oidc_logout_url": build_end_session_url(cfg),
+                    "switch_account_url": "/admin/oidc/login?prompt=login",
+                    "local_auth_enabled": cfg.local_auth_enabled,
+                },
+            ),
+            status_code=403,
+        )
+        _clear_flow_cookie(response)
+        response.delete_cookie(SESSION_COOKIE, path="/admin")
+        _attach_csrf(request, response, None)
+        return response
+
+    user_agent = request.headers.get("user-agent")
+
+    def persist_login() -> tuple[User, str]:
+        conn = connect(cfg)
+        try:
+            with transaction(conn):
+                oidc_user = upsert_oidc_user(
+                    conn,
+                    issuer=identity.issuer,
+                    sub=identity.sub,
+                    preferred_username=identity.preferred_username,
+                    display_name=identity.display_name,
+                )
+                sess_token = create_oidc_session(
+                    cfg,
+                    conn,
+                    oidc_user,
+                    identity=identity,
+                    ip=ip,
+                    user_agent=user_agent,
+                )
+                return oidc_user, sess_token
+        finally:
+            conn.close()
+
+    user, session_tok = await run_in_threadpool(persist_login)
+    emit("oidc_login_ok", user=user.username, sub=identity.sub, ip=ip)
+    response = RedirectResponse(flow.next_path or "/admin/", status_code=303)
+    _clear_flow_cookie(response)
+    _set_session_cookie(request, response, session_tok)
+    from prvaptmirror.auth import hash_session_token
+    from prvaptmirror.csrf import session_token as st
+
+    set_csrf_cookie(
+        response,
+        st(cfg.secret_key, hash_session_token(session_tok)),
+        secure=cookie_secure_flag(request, cfg),
+        max_age=cfg.session_days * 86400,
+    )
+    return response
+
+
 @router.post("/logout")
 async def logout(
     request: Request,
@@ -353,8 +617,10 @@ async def logout(
         delete_session(conn, request.cookies.get(SESSION_COOKIE))
     finally:
         conn.close()
-    response = RedirectResponse("/admin/login", status_code=303)
+    dest = "/admin/login?logged_out=1" if cfg.oidc_enabled else "/admin/login"
+    response = RedirectResponse(dest, status_code=303)
     response.delete_cookie(SESSION_COOKIE, path="/admin")
+    _clear_flow_cookie(response)
     return response
 
 
@@ -450,9 +716,21 @@ def _settings_response(
     user: User,
     values: dict[str, str],
     *,
+    oidc_secret_configured: bool | None = None,
     error: str | None = None,
     status_code: int = 200,
 ):
+    cfg = _cfg(request)
+    safe_values = dict(values)
+    safe_values.pop("oidc_client_secret_encrypted", None)
+    safe_values.pop("oidc_client_secret", None)
+    pub = (safe_values.get("public_url") or cfg.public_url).strip().rstrip("/")
+    callback_url = f"{pub}/admin/oidc/callback" if pub else cfg.oidc_callback_url()
+    secret_set = (
+        bool(cfg.oidc_client_secret_encrypted)
+        if oidc_secret_configured is None
+        else oidc_secret_configured
+    )
     response = templates.TemplateResponse(
         request,
         "settings.html",
@@ -461,7 +739,9 @@ def _settings_response(
             user,
             _csrf_expected(request, user),
             {
-                "values": values,
+                "values": safe_values,
+                "oidc_secret_configured": secret_set,
+                "oidc_callback_url": callback_url,
                 "error": error,
                 "saved": request.query_params.get("saved") == "1",
             },
@@ -889,7 +1169,69 @@ def settings_get(request: Request):
         return RedirectResponse("/admin/login", status_code=303)
     if user.must_change_password:
         return RedirectResponse("/admin/password", status_code=303)
-    return _settings_response(request, user, app_setting_values(_cfg(request)))
+    cfg = _cfg(request)
+    return _settings_response(
+        request,
+        user,
+        ui_setting_values(cfg),
+        oidc_secret_configured=bool(cfg.oidc_client_secret_encrypted),
+    )
+
+
+@router.post("/settings/oidc/test", response_class=HTMLResponse)
+async def settings_oidc_test(
+    request: Request,
+    csrf_token: Annotated[str, Form()] = "",
+    oidc_issuer: Annotated[str, Form()] = "",
+    public_url: Annotated[str, Form()] = "",
+):
+    user = current_user(request)
+    partial = request.headers.get("HX-Request") == "true"
+    if user is None:
+        if partial:
+            return Response(status_code=204, headers={"HX-Redirect": "/admin/login"})
+        return HTMLResponse("请先登录", status_code=401)
+    cfg = _cfg(request)
+    if not verify_csrf(request, cfg, csrf_token, _csrf_expected(request, user)):
+        return HTMLResponse("CSRF 校验失败", status_code=403)
+    if user.must_change_password:
+        if partial:
+            return Response(status_code=204, headers={"HX-Redirect": "/admin/password"})
+        return HTMLResponse("请先修改初始密码", status_code=403)
+
+    effective_public_url = public_url.strip() or cfg.public_url
+    try:
+        normalized_issuer = normalize_oidc_issuer(oidc_issuer)
+        if not normalized_issuer:
+            raise OidcConfigError("请先填写 YPASS Issuer 地址")
+        probe = await asyncio.to_thread(
+            probe_oidc_provider,
+            normalized_issuer,
+            public_url=effective_public_url,
+        )
+    except (OidcConfigError, OidcError) as exc:
+        return templates.TemplateResponse(
+            request,
+            "oidc_test_result.html",
+            {"error": str(exc), "probe": None},
+        )
+    return templates.TemplateResponse(
+        request,
+        "oidc_test_result.html",
+        {"error": None, "probe": probe},
+    )
+
+
+def _revoke_stale_auth_sessions(conn, before: Config, after: Config) -> None:
+    if (
+        not after.oidc_enabled
+        or before.oidc_issuer != after.oidc_issuer
+        or before.oidc_client_id != after.oidc_client_id
+        or before.oidc_client_secret_encrypted != after.oidc_client_secret_encrypted
+    ):
+        delete_sessions_by_method(conn, "oidc")
+    if not after.local_auth_enabled:
+        delete_sessions_by_method(conn, "local")
 
 
 class _SettingsPublishFailure(RuntimeError):
@@ -911,6 +1253,14 @@ async def settings_post(
     max_upload_files: Annotated[str, Form()] = "",
     session_days: Annotated[str, Form()] = "",
     package_keep_versions: Annotated[str, Form()] = "",
+    auth_mode: Annotated[str | None, Form()] = None,
+    oidc_issuer: Annotated[str | None, Form()] = None,
+    oidc_client_id: Annotated[str | None, Form()] = None,
+    oidc_client_secret: Annotated[str, Form()] = "",
+    clear_oidc_secret: Annotated[str, Form()] = "",
+    oidc_admin_groups: Annotated[str | None, Form()] = None,
+    oidc_admin_users: Annotated[str | None, Form()] = None,
+    confirm_ypass_only: Annotated[str, Form()] = "",
     confirm_repository_change: Annotated[str, Form()] = "",
 ):
     user = current_user(request)
@@ -922,6 +1272,14 @@ async def settings_post(
         return HTMLResponse("CSRF 校验失败", status_code=403)
     if user.must_change_password:
         return RedirectResponse("/admin/password", status_code=303)
+
+    base = request.app.state.base_cfg
+    if oidc_client_secret.strip():
+        secret_enc = encrypt_oidc_secret(base.secret_key, oidc_client_secret.strip())
+    elif clear_oidc_secret == "yes":
+        secret_enc = ""
+    else:
+        secret_enc = current.oidc_client_secret_encrypted
 
     values = {
         "public_url": public_url,
@@ -935,23 +1293,70 @@ async def settings_post(
         "max_upload_files": max_upload_files,
         "session_days": session_days,
         "package_keep_versions": package_keep_versions or str(current.package_keep_versions),
+        "auth_mode": current.auth_mode if auth_mode is None else auth_mode,
+        "oidc_issuer": current.oidc_issuer if oidc_issuer is None else oidc_issuer,
+        "oidc_client_id": current.oidc_client_id if oidc_client_id is None else oidc_client_id,
+        "oidc_client_secret_encrypted": secret_enc,
+        "oidc_admin_groups": ",".join(current.oidc_admin_groups) if oidc_admin_groups is None else oidc_admin_groups,
+        "oidc_admin_users": ",".join(current.oidc_admin_users) if oidc_admin_users is None else oidc_admin_users,
     }
+    secret_configured = bool(secret_enc)
     try:
-        candidate = config_from_app_values(request.app.state.base_cfg, values)
+        candidate = config_from_app_values(base, values)
     except (SettingsValidationError, RuntimeError) as exc:
-        return _settings_response(request, user, values, error=str(exc), status_code=400)
+        return _settings_response(
+            request,
+            user,
+            values,
+            oidc_secret_configured=secret_configured,
+            error=str(exc),
+            status_code=400,
+        )
+
+    if user.is_oidc and candidate.oidc_enabled:
+        same_issuer = (user.oidc_issuer or "").rstrip("/") == candidate.oidc_issuer.rstrip("/")
+        still_admin = is_oidc_admin(
+            candidate,
+            sub=user.oidc_sub,
+            preferred_username=user.session_oidc_username,
+            groups=user.oidc_groups,
+        )
+        if not same_issuer or not still_admin:
+            return _settings_response(
+                request,
+                user,
+                values,
+                oidc_secret_configured=secret_configured,
+                error="新的 YPASS 配置或权限白名单会将你当前登录的账号排除在管理员之外，请确保当前账号或所属用户组仍在允许列表中",
+                status_code=400,
+            )
+
+    if (
+        not user.is_oidc
+        and candidate.auth_mode == "ypass_only"
+        and current.auth_mode != "ypass_only"
+        and confirm_ypass_only != "yes"
+    ):
+        return _settings_response(
+            request,
+            user,
+            values,
+            oidc_secret_configured=secret_configured,
+            error="切换到「仅 YPASS 登录」会关闭网页本地密码入口，请勾选确认项后再保存（建议先在混合模式下验证一次 YPASS 登录）",
+            status_code=400,
+        )
 
     if repository_settings_changed(current, candidate) and confirm_repository_change != "yes":
         return _settings_response(
             request,
             user,
             values,
+            oidc_secret_configured=secret_configured,
             error="仓库元数据发生变化，请勾选确认后再保存",
             status_code=400,
         )
 
     def work() -> str | None:
-        base = request.app.state.base_cfg
         conn = connect(base)
         try:
             before = load_app_config(base, conn)
@@ -961,6 +1366,7 @@ async def settings_post(
             ):
                 with transaction(conn):
                     save_app_config(conn, candidate)
+                    _revoke_stale_auth_sessions(conn, before, candidate)
                 return None
 
             with publish_lock(before):
@@ -971,6 +1377,7 @@ async def settings_post(
                         raise _SettingsPublishFailure(result.error or "索引重建失败")
                     with transaction(conn):
                         save_app_config(conn, candidate)
+                        _revoke_stale_auth_sessions(conn, before, candidate)
                         set_setting(conn, SETTINGS_PENDING_KEY, "0")
                 except Exception as exc:
                     try:
@@ -989,7 +1396,14 @@ async def settings_post(
     loop = asyncio.get_running_loop()
     error = await loop.run_in_executor(None, work)
     if error:
-        return _settings_response(request, user, values, error=error, status_code=500)
+        return _settings_response(
+            request,
+            user,
+            values,
+            oidc_secret_configured=secret_configured,
+            error=error,
+            status_code=500,
+        )
     request.app.state.cfg = candidate
     return RedirectResponse("/admin/settings?saved=1", status_code=303)
 
@@ -1282,6 +1696,8 @@ def password_get(request: Request):
     user = current_user(request)
     if user is None:
         return RedirectResponse("/admin/login", status_code=303)
+    if user.is_oidc:
+        return HTMLResponse("YPASS 单点登录账号不使用本地密码，请前往 YPAGE 管理密码。", status_code=403)
     response = templates.TemplateResponse(
         request,
         "password.html",
@@ -1301,6 +1717,8 @@ async def password_post(
     user = current_user(request)
     if user is None:
         return RedirectResponse("/admin/login", status_code=303)
+    if user.is_oidc:
+        return HTMLResponse("YPASS 单点登录账号不使用本地密码，请前往 YPAGE 管理密码。", status_code=403)
     cfg = _cfg(request)
     expected = _csrf_expected(request, user)
     if not verify_csrf(request, cfg, csrf_token, expected):

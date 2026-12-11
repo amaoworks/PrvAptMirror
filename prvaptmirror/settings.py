@@ -11,8 +11,16 @@ import re
 from dataclasses import replace
 from urllib.parse import urlparse
 
-from prvaptmirror.config import Config, validate_startup
+from prvaptmirror.config import AUTH_MODES, Config, validate_startup
 from prvaptmirror.db import set_setting
+from prvaptmirror.oidc import (
+    OidcConfigError,
+    OidcError,
+    decrypt_oidc_secret,
+    normalize_acl_items,
+    normalize_oidc_client_id,
+    normalize_oidc_issuer,
+)
 
 SETTING_PREFIX = "app."
 SETTINGS_PENDING_KEY = "app.settings_pending"
@@ -28,6 +36,12 @@ APP_SETTING_NAMES = (
     "max_upload_files",
     "session_days",
     "package_keep_versions",
+    "auth_mode",
+    "oidc_issuer",
+    "oidc_client_id",
+    "oidc_client_secret_encrypted",
+    "oidc_admin_groups",
+    "oidc_admin_users",
 )
 REPOSITORY_SETTING_NAMES = frozenset(
     {"suite", "codename", "component", "architectures", "origin", "label"}
@@ -55,7 +69,19 @@ def app_setting_values(cfg: Config) -> dict[str, str]:
         "max_upload_files": str(cfg.max_upload_files),
         "session_days": str(cfg.session_days),
         "package_keep_versions": str(cfg.package_keep_versions),
+        "auth_mode": cfg.auth_mode,
+        "oidc_issuer": cfg.oidc_issuer,
+        "oidc_client_id": cfg.oidc_client_id,
+        "oidc_client_secret_encrypted": cfg.oidc_client_secret_encrypted,
+        "oidc_admin_groups": ",".join(cfg.oidc_admin_groups),
+        "oidc_admin_users": ",".join(cfg.oidc_admin_users),
     }
+
+
+def ui_setting_values(cfg: Config) -> dict[str, str]:
+    values = app_setting_values(cfg)
+    values.pop("oidc_client_secret_encrypted", None)
+    return values
 
 
 def _bounded_int(name: str, raw: str, minimum: int, maximum: int) -> int:
@@ -120,6 +146,36 @@ def config_from_app_values(base: Config, values: dict[str, str]) -> Config:
     if len(archs) > 16:
         raise SettingsValidationError("最多配置 16 个架构")
 
+    raw_mode = values.get("auth_mode", base.auth_mode)
+    auth_mode = raw_mode.strip().lower() if isinstance(raw_mode, str) else ""
+    if auth_mode not in AUTH_MODES:
+        raise SettingsValidationError("认证模式无效，请选择仅本地密码、混合模式或仅 YPASS 登录")
+
+    try:
+        oidc_issuer = normalize_oidc_issuer(values.get("oidc_issuer", base.oidc_issuer))
+        oidc_client_id = normalize_oidc_client_id(values.get("oidc_client_id", base.oidc_client_id))
+        oidc_admin_groups = normalize_acl_items(
+            values.get("oidc_admin_groups", ",".join(base.oidc_admin_groups)),
+            field_name="允许的管理员用户组",
+            lowercase=False,
+        )
+        oidc_admin_users = normalize_acl_items(
+            values.get("oidc_admin_users", ",".join(base.oidc_admin_users)),
+            field_name="允许的管理员账号",
+            lowercase=True,
+        )
+    except OidcConfigError as exc:
+        raise SettingsValidationError(str(exc)) from exc
+
+    oidc_secret_enc = values.get("oidc_client_secret_encrypted", base.oidc_client_secret_encrypted).strip()
+    if oidc_secret_enc:
+        try:
+            if not decrypt_oidc_secret(base.secret_key, oidc_secret_enc):
+                oidc_secret_enc = ""
+        except OidcError as exc:
+            if auth_mode in {"hybrid", "ypass_only"}:
+                raise SettingsValidationError(str(exc)) from exc
+
     cfg = replace(
         base,
         public_url=public_url,
@@ -141,8 +197,17 @@ def config_from_app_values(base: Config, values: dict[str, str]) -> Config:
         package_keep_versions=_bounded_int(
             "软件包保留版本数", values.get("package_keep_versions", str(base.package_keep_versions)), 1, 100
         ),
+        auth_mode=auth_mode,
+        oidc_issuer=oidc_issuer,
+        oidc_client_id=oidc_client_id,
+        oidc_client_secret_encrypted=oidc_secret_enc,
+        oidc_admin_groups=oidc_admin_groups,
+        oidc_admin_users=oidc_admin_users,
     )
-    validate_startup(cfg)
+    try:
+        validate_startup(cfg)
+    except RuntimeError as exc:
+        raise SettingsValidationError(str(exc)) from exc
     return cfg
 
 

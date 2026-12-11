@@ -167,6 +167,11 @@ header :focus-visible { outline-color: #d4f4e6; }
 .account-menu :focus-visible { outline-color: var(--acc); }
 .account-menu .btn { display: flex; width: 100%; }
 .account-menu form { margin-top: 0.35rem; }
+.account-provider {
+  padding: 0.3rem 0.55rem 0.2rem;
+  font-size: 0.78rem;
+  text-align: center;
+}
 
 /* Main Layout & Typography */
 main {
@@ -263,6 +268,38 @@ h2 {
 .auth-submit button {
   width: 100%;
   height: 2.55rem;
+}
+.auth-oidc-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+.auth-primary-btn {
+  width: 100%;
+  height: 2.6rem;
+}
+.auth-fallback {
+  margin-top: 1.25rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--line-subtle);
+}
+.auth-fallback summary {
+  cursor: pointer;
+  font-size: 0.88rem;
+  font-weight: 500;
+  color: var(--muted);
+  user-select: none;
+}
+.auth-fallback summary:hover {
+  color: var(--ink);
+}
+.auth-fallback[open] summary {
+  margin-bottom: 0.8rem;
+  color: var(--ink);
+}
+.auth-hint {
+  margin-top: 1rem;
+  text-align: center;
 }
 
 /* Confirmation Dialog */
@@ -502,6 +539,46 @@ button:disabled, .btn:disabled {
   background: var(--danger-light);
   border: 1px solid var(--danger-border);
   color: var(--danger);
+}
+.flash.warn, p.warn.flash {
+  background: var(--warning-light);
+  border: 1px solid var(--warning-border);
+  color: var(--warning);
+}
+.oidc-fields-wrap {
+  margin-top: 1.15rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--line-subtle);
+}
+.oidc-callback-block {
+  margin-bottom: 0.85rem;
+}
+.oidc-code-box {
+  margin: 0.45rem 0 0.35rem;
+}
+.oidc-probe-panel {
+  margin-top: 0.75rem;
+}
+.oidc-probe-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.55rem;
+  margin: 0 0 0.7rem;
+  font-size: 0.89rem;
+}
+.oidc-lockout-panel {
+  margin-top: 1.15rem;
+  border-color: var(--warning-border);
+  background: var(--warning-light);
+}
+.oidc-lockout-panel .checkbox-label {
+  margin: 0;
+  align-items: flex-start;
+}
+.oidc-lockout-panel input[type="checkbox"] {
+  margin-top: 0.2rem;
+  flex-shrink: 0;
 }
 .page-notice { margin: 0 0 1.15rem; }
 

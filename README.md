@@ -55,9 +55,21 @@ Put Caddy / Traefik / host nginx in front of that port if you need HTTPS.
 
 ## Web settings
 
-After login, use **Settings** to manage the public URL, Suite, Codename, Component, architectures, Origin, Label, upload limits, and new-session lifetime. On the first start, environment-backed application values only seed the database; saved web settings are authoritative afterward. Repository metadata changes rebuild and re-sign the indexes with rollback protection; an interrupted change is reconciled on the next start.
+After login, use **Settings** to manage the public URL, authentication & YPASS permissions, Suite, Codename, Component, architectures, Origin, Label, upload limits, and new-session lifetime. On the first start, environment-backed application values only seed the database; saved web settings are authoritative afterward. Repository metadata changes rebuild and re-sign the indexes with rollback protection; an interrupted change is reconciled on the next start.
 
 The image version, host data directory, bind address, port, trusted proxies, and secrets remain deployment settings. `.env.example` therefore contains only four deployment values.
+
+### YPASS SSO and access control
+
+The admin UI natively supports [YPAGE](https://github.com/amaoworks/YPAGE)'s built-in **YPASS** OIDC provider (Authorization Code + PKCE `S256`) without intercepting APT client traffic under `/apt/` or health probes (`/healthz`, `/readyz`, and YPAGE status checks):
+
+1. Register a client in YPAGE `/oidc` with the Redirect URI `<public_url>/admin/oidc/callback` shown on the **Settings** page (enabling "Skip consent" in YPAGE allows zero-click SSO from the YPAGE portal).
+2. In **Settings → Authentication & YPASS permissions**, choose an authentication mode:
+   - **Local password only** (default);
+   - **Hybrid** (recommended): YPASS SSO with a collapsible local break-glass password form;
+   - **YPASS SSO only**: disables web password login and automatically initiates YPASS login for unauthenticated browsers.
+3. Enter the Issuer, Client ID, and Client Secret (Fernet-encrypted using a key derived from `data/secret-key` and never echoed back), and optionally click **Test YPASS connection** to verify Discovery and JWKS signing keys.
+4. **Fail-closed administrator allowlist**: any active YPASS user can authenticate at the IdP, so enabling YPASS requires at least one allowed **administrator group** (`groups` claim) or **administrator account** (`preferred_username` or `sub`). Authenticated users outside the allowlist receive a `403` access-denied page. OIDC sessions cannot view or set a local password, and periodically revalidate account status and group membership against YPASS.
 
 ## Automatic package sources
 
@@ -84,10 +96,11 @@ The existing bind mount persists everything across image upgrades and container 
 
 No worker image or worker service is built: the web server, scheduler, downloader, package importer, and APT publisher all run in the one `app` container.
 
-To recover a forgotten administrator password from an interactive terminal:
+To recover a forgotten administrator password or restore local login if YPASS becomes unavailable while in `ypass_only` mode:
 
 ```bash
 docker compose exec app prvaptmirror-admin reset-password --username admin
+docker compose exec app prvaptmirror-admin auth-mode --mode hybrid
 ```
 
 ## Container releases

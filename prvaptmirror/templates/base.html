@@ -23,9 +23,13 @@
           <a href="/admin/settings" {% if path.startswith('/admin/settings') %}aria-current="page"{% endif %}>设置</a>
         </nav>
         <details class="account">
-          <summary>{{ user.username }}</summary>
+          <summary>{{ user.label }}</summary>
           <div class="account-menu">
-            <a href="/admin/password" class="btn btn-secondary">修改密码</a>
+            {% if user.is_oidc %}
+              <div class="account-provider muted">YPASS 单点登录</div>
+            {% else %}
+              <a href="/admin/password" class="btn btn-secondary">修改密码</a>
+            {% endif %}
             <form action="/admin/logout" method="post">
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <button type="submit" class="btn-secondary btn">退出登录</button>
